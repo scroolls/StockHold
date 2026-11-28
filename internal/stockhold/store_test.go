@@ -223,7 +223,7 @@ func TestConcurrentSameKeyAndExpiredConfirm(t *testing.T) {
 func TestReadExpiryAndMissingResources(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
-	now := time.Now().UTC()
+	now := time.Now().UTC().Add(time.Hour)
 	if _, err := s.CreateItem(ctx, "READ-01", "Reader", 2); err != nil {
 		t.Fatal(err)
 	}

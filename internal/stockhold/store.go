@@ -273,13 +273,21 @@ func (s *Store) GetReservation(ctx context.Context, id string, now time.Time) (R
 		now = time.Now().UTC()
 	}
 	if r.Status == "pending" && !now.Before(r.ExpiresAt) {
-		return s.Transition(ctx, id, "expire", time.Time{})
+		return s.Transition(ctx, id, "expire", now)
 	}
 	return r, nil
 }
 
 func (s *Store) Transition(ctx context.Context, id, action string, now time.Time) (Reservation, error) {
-	if action != "confirm" && action != "cancel" && action != "expire" {
+	var wanted string
+	switch action {
+	case "confirm":
+		wanted = "confirmed"
+	case "cancel":
+		wanted = "cancelled"
+	case "expire":
+		wanted = "expired"
+	default:
 		return Reservation{}, ErrInvalid
 	}
 	tx, err := s.pool.Begin(ctx)
@@ -298,7 +306,6 @@ func (s *Store) Transition(ctx context.Context, id, action string, now time.Time
 	if now.IsZero() {
 		now = time.Now().UTC()
 	}
-	wanted := map[string]string{"confirm": "confirmed", "cancel": "cancelled", "expire": "expired"}[action]
 	if r.Status == wanted {
 		return r, tx.Commit(ctx)
 	}
