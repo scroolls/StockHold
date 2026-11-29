@@ -220,6 +220,83 @@ func TestConcurrentSameKeyAndExpiredConfirm(t *testing.T) {
 	}
 }
 
+func TestConcurrentExpiryBatchesLockItemsInTheSameOrder(t *testing.T) {
+	s := testStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	p := openTestPool(t, ctx)
+	now := time.Now().UTC()
+	for _, sku := range []string{"LOCK-A", "LOCK-B"} {
+		if _, err := s.CreateItem(ctx, sku, sku, 2); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, sku := range []string{"LOCK-A", "LOCK-B", "LOCK-B", "LOCK-A"} {
+		key := fmt.Sprintf("expiry-batch-%d", i)
+		start := now.Add(time.Duration(i-10) * time.Second)
+		if _, _, err := s.Reserve(ctx, sku, 1, time.Second, key, start); err != nil {
+			t.Fatal(err)
+		}
+	}
+	firstItem, err := p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer firstItem.Rollback(ctx)
+	secondItem, err := p.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer secondItem.Rollback(ctx)
+	if _, err := firstItem.Exec(ctx, `SELECT sku FROM items WHERE sku='LOCK-A' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := secondItem.Exec(ctx, `SELECT sku FROM items WHERE sku='LOCK-B' FOR UPDATE`); err != nil {
+		t.Fatal(err)
+	}
+	results := make(chan error, 2)
+	for worker := 1; worker <= 2; worker++ {
+		go func() {
+			n, err := s.ExpirePending(ctx, now, 2)
+			if err == nil && n != 2 {
+				err = fmt.Errorf("expired %d reservations, want 2", n)
+			}
+			results <- err
+		}()
+		// Wait for this worker to lock its reservation rows and reach the item update.
+		for {
+			var waiting int
+			err := p.QueryRow(ctx, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname=current_database() AND wait_event_type='Lock'
+				AND query LIKE 'UPDATE items SET available=available+%'`).Scan(&waiting)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if waiting == worker {
+				break
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	}
+	if err := firstItem.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := secondItem.Commit(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		if err := <-results; err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, sku := range []string{"LOCK-A", "LOCK-B"} {
+		item, err := s.GetItem(ctx, sku)
+		if err != nil || item.Available != 2 || item.OnHand != 2 {
+			t.Fatalf("stock after concurrent expiry: %+v, %v", item, err)
+		}
+	}
+}
+
 func TestReadExpiryAndMissingResources(t *testing.T) {
 	s := testStore(t)
 	ctx := context.Background()
@@ -328,6 +405,12 @@ func TestGRPCFlowAndValidation(t *testing.T) {
 		t.Fatalf("health: %+v, %v", health, err)
 	}
 	ctx = metadata.AppendToOutgoingContext(ctx, "x-api-key", "local-test-api-key-123")
+	_, err = client.CreateItem(ctx, &stockholdv1.CreateItemRequest{
+		Sku: "rpc-01", Name: "Invalid\x00name", Quantity: 2,
+	})
+	if status.Code(err) != codes.InvalidArgument {
+		t.Fatalf("invalid item name: %v", err)
+	}
 	item, err := client.CreateItem(ctx, &stockholdv1.CreateItemRequest{Sku: "rpc-01", Name: "Sensor", Quantity: 2})
 	if err != nil || item.GetSku() != "RPC-01" {
 		t.Fatalf("create: %+v, %v", item, err)
@@ -515,13 +598,55 @@ func TestOutboxRetryAndLeaseRecovery(t *testing.T) {
 	}
 }
 
+func TestOutboxRecordsLongUnicodeErrorsAndReleasesLease(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+	p := openTestPool(t, ctx)
+	if _, err := s.CreateItem(ctx, "BROKER-01", "Sensor", 1); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Add(time.Second)
+	events, err := s.ClaimOutbox(ctx, now, 1, 30*time.Second)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("claim: %v, %v", events, err)
+	}
+	event := events[0]
+	next := now.Add(time.Second)
+	message := "\x00" + strings.Repeat("a", 495) + "\U0001F680 after the byte limit"
+	if err := s.MarkFailed(ctx, event.ID, event.Token, next, errors.New(message)); err != nil {
+		t.Fatal(err)
+	}
+	var stored string
+	if err := p.QueryRow(ctx, `SELECT last_error FROM outbox_events WHERE id=$1`, event.ID).Scan(&stored); err != nil {
+		t.Fatal(err)
+	}
+	if want := "\uFFFD" + strings.Repeat("a", 495); stored != want {
+		t.Fatalf("unexpected stored error: %q", stored)
+	}
+	events, err = s.ClaimOutbox(ctx, next, 1, 30*time.Second)
+	if err != nil || len(events) != 1 || events[0].ID != event.ID || events[0].Token == event.Token {
+		t.Fatalf("reclaim at retry time: %v, %v", events, err)
+	}
+}
+
+func openTestPool(t *testing.T, ctx context.Context) *pgxpool.Pool {
+	t.Helper()
+	p, err := pgxpool.New(ctx, os.Getenv("TEST_DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return p
+}
+
 func TestKafkaDelivery(t *testing.T) {
 	brokers := os.Getenv("TEST_KAFKA_BROKERS")
 	if brokers == "" {
 		t.Skip("set TEST_KAFKA_BROKERS to verify delivery through a Kafka-compatible broker")
 	}
 	s := testStore(t)
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
+	defer cancel()
 	sku := fmt.Sprintf("KAFKA-%d", time.Now().UnixNano())
 	if _, err := s.CreateItem(ctx, sku, "Broker test item", 4); err != nil {
 		t.Fatal(err)
@@ -529,11 +654,25 @@ func TestKafkaDelivery(t *testing.T) {
 	publisher := outbox.NewKafkaPublisher(brokers)
 	defer publisher.Close()
 	dispatcher := &outbox.Dispatcher{Store: s, Publisher: publisher, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
-	if n, err := dispatcher.DispatchOnce(ctx); err != nil || n != 1 {
-		t.Fatalf("dispatch: n=%d err=%v", n, err)
-	}
-	if pending, err := s.PendingOutbox(ctx); err != nil || pending != 0 {
-		t.Fatalf("pending after broker acknowledgement: %d, %v", pending, err)
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := dispatcher.DispatchOnce(ctx); err != nil {
+			t.Fatalf("dispatch: %v", err)
+		}
+		pending, err := s.PendingOutbox(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pending == 0 {
+			break
+		}
+		// A new topic can exist before the broker can publish to its leader.
+		select {
+		case <-ctx.Done():
+			t.Fatalf("broker did not acknowledge outbox event: %v", ctx.Err())
+		case <-ticker.C:
+		}
 	}
 	reader := kafka.NewReader(kafka.ReaderConfig{
 		Brokers: strings.Split(brokers, ","), Topic: stockhold.EventsTopic,
@@ -541,10 +680,8 @@ func TestKafkaDelivery(t *testing.T) {
 		StartOffset: kafka.FirstOffset, MinBytes: 1, MaxBytes: 1 << 20,
 	})
 	defer reader.Close()
-	readCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	defer cancel()
 	for {
-		message, err := reader.ReadMessage(readCtx)
+		message, err := reader.ReadMessage(ctx)
 		if err != nil {
 			t.Fatalf("read published event: %v", err)
 		}

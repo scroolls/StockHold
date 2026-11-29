@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -39,24 +41,14 @@ func (s *Store) Ping(ctx context.Context) error { return s.pool.Ping(ctx) }
 
 // Migrate serializes startup migrations across service instances.
 func (s *Store) Migrate(ctx context.Context) error {
-	conn, err := s.pool.Acquire(ctx)
-	if err != nil {
-		return err
-	}
-	defer conn.Release()
-	if _, err := conn.Exec(ctx, "SELECT pg_advisory_lock(738254911)"); err != nil {
-		return err
-	}
-	defer func() {
-		unlockCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		_, _ = conn.Exec(unlockCtx, "SELECT pg_advisory_unlock(738254911)")
-	}()
-	tx, err := conn.Begin(ctx)
+	tx, err := s.pool.Begin(ctx)
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, "SELECT pg_advisory_xact_lock(738254911)"); err != nil {
+		return err
+	}
 	if _, err := tx.Exec(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (
 		version integer PRIMARY KEY,
 		applied_at timestamptz NOT NULL DEFAULT now()
@@ -70,6 +62,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 		{1, "migrations/001_init.sql"},
 		{2, "migrations/002_outbox.sql"},
 		{3, "migrations/003_event_order.sql"},
+		{4, "migrations/004_unpublished_events.sql"},
 	} {
 		var applied bool
 		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM schema_migrations WHERE version=$1)`, step.version).Scan(&applied); err != nil {
@@ -101,6 +94,9 @@ func (s *Store) CreateItem(ctx context.Context, sku, name string, quantity int64
 	name = strings.TrimSpace(name)
 	if len(name) < 1 || len(name) > 120 {
 		return item, fmt.Errorf("%w: name must be 1-120 bytes", ErrInvalid)
+	}
+	if !utf8.ValidString(name) || strings.ContainsRune(name, 0) {
+		return item, fmt.Errorf("%w: name must be valid UTF-8 without NUL", ErrInvalid)
 	}
 	if err = ValidateQuantity(quantity); err != nil {
 		return item, err
@@ -379,6 +375,8 @@ func (s *Store) ExpirePending(ctx context.Context, now time.Time, limit int) (in
 	if err != nil {
 		return 0, err
 	}
+	// Overlapping sweeps must acquire item locks in the same order.
+	slices.SortStableFunc(batch, func(a, b expired) int { return strings.Compare(a.sku, b.sku) })
 	for _, e := range batch {
 		if _, err := tx.Exec(ctx, `UPDATE reservations SET status='expired', updated_at=$2 WHERE id=$1`, e.id, now); err != nil {
 			return 0, err

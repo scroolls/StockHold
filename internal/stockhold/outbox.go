@@ -5,7 +5,9 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -114,9 +116,14 @@ func (s *Store) MarkPublished(ctx context.Context, id, token string, now time.Ti
 }
 
 func (s *Store) MarkFailed(ctx context.Context, id, token string, next time.Time, cause error) error {
-	message := cause.Error()
-	if len(message) > 500 {
-		message = message[:500]
+	const maxErrorBytes = 500
+	message := strings.ToValidUTF8(strings.ReplaceAll(cause.Error(), "\x00", "\uFFFD"), "\uFFFD")
+	if len(message) > maxErrorBytes {
+		end := maxErrorBytes
+		for !utf8.RuneStart(message[end]) {
+			end--
+		}
+		message = message[:end]
 	}
 	tag, err := s.pool.Exec(ctx, `UPDATE outbox_events
 		SET available_at=$3, locked_until=NULL, lock_token=NULL, last_error=$4
