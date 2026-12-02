@@ -2,6 +2,7 @@ package stockhold_test
 
 import (
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/segmentio/kafka-go"
 	"google.golang.org/grpc"
@@ -38,24 +40,49 @@ func testStore(t *testing.T) *stockhold.Store {
 		t.Skip("set TEST_DATABASE_URL to a dedicated database ending in _test")
 	}
 	u, err := url.Parse(dsn)
-	if err != nil || !strings.HasSuffix(strings.TrimPrefix(u.Path, "/"), "_test") {
+	if err != nil || (u.Scheme != "postgres" && u.Scheme != "postgresql") {
+		t.Fatal("TEST_DATABASE_URL must be a PostgreSQL connection URL")
+	}
+	config, err := pgxpool.ParseConfig(dsn)
+	if err != nil || !strings.HasSuffix(config.ConnConfig.Database, "_test") {
 		t.Fatal("TEST_DATABASE_URL must point to a dedicated *_test database")
 	}
-	ctx := context.Background()
-	s, err := stockhold.Open(ctx, dsn)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	admin, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(admin.Close)
+	schema := "stockhold_test_" + strings.ToLower(rand.Text())
+	identifier := pgx.Identifier{schema}.Sanitize()
+	if _, err := admin.Exec(ctx, "CREATE SCHEMA "+identifier); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := admin.Exec(ctx, "DROP SCHEMA "+identifier+" CASCADE"); err != nil {
+			t.Errorf("remove test schema: %v", err)
+		}
+	})
+	params := u.Query()
+	params.Del("options")
+	params.Set("search_path", schema)
+	params.Set("application_name", schema)
+	u.RawQuery = params.Encode()
+	t.Setenv("TEST_DATABASE_URL", u.String())
+	probe := openTestPool(t, ctx)
+	var actualSchema string
+	if err := probe.QueryRow(ctx, "SELECT current_schema()").Scan(&actualSchema); err != nil || actualSchema != schema {
+		t.Fatalf("test connection must use its isolated schema: %q, %v", actualSchema, err)
+	}
+	s, err := stockhold.Open(ctx, u.String())
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.Close)
 	if err := s.Migrate(ctx); err != nil {
-		t.Fatal(err)
-	}
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
-	if _, err := pool.Exec(ctx, "TRUNCATE outbox_events, reservations, stock_receipts, items"); err != nil {
 		t.Fatal(err)
 	}
 	return s
@@ -73,7 +100,7 @@ func TestReservationLifecycle(t *testing.T) {
 		t.Fatalf("reserve: %v, replay=%v", err, replay)
 	}
 	again, replay, err := s.Reserve(ctx, "cam-01", 4, time.Minute, "order-0001", now)
-	if err != nil || !replay || again.ID != r.ID {
+	if err != nil || !replay || again.ID != r.ID || !again.ExpiresAt.Equal(r.ExpiresAt) {
 		t.Fatalf("replay: %+v, %v", again, err)
 	}
 	if _, _, err := s.Reserve(ctx, "CAM-01", 5, time.Minute, "order-0001", now); !errors.Is(err, stockhold.ErrConflict) {
@@ -338,31 +365,57 @@ func TestReadExpiryAndMissingResources(t *testing.T) {
 }
 
 func TestConfirmationWaitsPastDeadline(t *testing.T) {
+	for _, source := range []struct{ name, query string }{
+		{"reservation", "SELECT id FROM reservations WHERE id=$1 FOR UPDATE"},
+		{"inventory", "SELECT sku FROM items WHERE sku=$1 FOR NO KEY UPDATE"},
+	} {
+		t.Run(source.name, func(t *testing.T) {
+			testConfirmationWaitsPastDeadline(t, source.name, source.query)
+		})
+	}
+}
+
+func testConfirmationWaitsPastDeadline(t *testing.T, source, lockQuery string) {
+	t.Helper()
 	s := testStore(t)
-	ctx := context.Background()
-	dsn := os.Getenv("TEST_DATABASE_URL")
+	ctx, cancel := context.WithTimeout(t.Context(), 6*time.Second)
+	defer cancel()
 	if _, err := s.CreateItem(ctx, "LOCK-01", "Locked item", 1); err != nil {
 		t.Fatal(err)
 	}
-	r, _, err := s.Reserve(ctx, "LOCK-01", 1, time.Second, "lock-deadline-001", time.Now().UTC())
+	r, _, err := s.Reserve(ctx, "LOCK-01", 1, 2*time.Second, "lock-deadline-001", time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool, err := pgxpool.New(ctx, dsn)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer pool.Close()
+	pool := openTestPool(t, ctx)
 	lock, err := pool.Begin(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer lock.Rollback(ctx)
-	if _, err := lock.Exec(ctx, `SELECT id FROM reservations WHERE id=$1 FOR UPDATE`, r.ID); err != nil {
+	argument := r.ID
+	if source == "inventory" {
+		argument = r.SKU
+	}
+	if _, err := lock.Exec(ctx, lockQuery, argument); err != nil {
 		t.Fatal(err)
 	}
 	done := make(chan error, 1)
 	go func() { _, err := s.Transition(ctx, r.ID, "confirm", time.Time{}); done <- err }()
+	var blocked bool
+	for time.Now().Before(r.ExpiresAt) {
+		if err := pool.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+			WHERE application_name = current_setting('application_name') AND wait_event_type = 'Lock')`).Scan(&blocked); err != nil {
+			t.Fatal(err)
+		}
+		if blocked {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !blocked || !time.Now().Before(r.ExpiresAt) {
+		t.Fatal("confirmation did not contend for the lock before the deadline")
+	}
 	if wait := time.Until(r.ExpiresAt.Add(100 * time.Millisecond)); wait > 0 {
 		time.Sleep(wait)
 	}
@@ -380,6 +433,37 @@ func TestConfirmationWaitsPastDeadline(t *testing.T) {
 	item, _ := s.GetItem(ctx, "LOCK-01")
 	if item.Available != 1 || item.OnHand != 1 {
 		t.Fatalf("stock after deadline: %+v", item)
+	}
+}
+
+func TestExpiredReservationReplayReleasesStockOnce(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	const sku = "RETRY-01"
+	const key = "retry-expiry-001"
+	if _, err := s.CreateItem(ctx, sku, "Test item", 3); err != nil {
+		t.Fatal(err)
+	}
+	first, _, err := s.Reserve(ctx, sku, 2, time.Minute, key, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		r, replayed, err := s.Reserve(ctx, sku, 2, time.Minute, key, now.Add(2*time.Minute))
+		if err != nil || !replayed || r.ID != first.ID || r.Status != "expired" {
+			t.Fatalf("expired replay: %+v, replay=%v, error=%v", r, replayed, err)
+		}
+	}
+	if _, err := s.Transition(ctx, first.ID, "confirm", now.Add(2*time.Minute)); !errors.Is(err, stockhold.ErrExpired) {
+		t.Fatalf("confirm expired reservation: %v", err)
+	}
+	item, err := s.GetItem(ctx, sku)
+	if err != nil || item.Available != 3 || item.OnHand != 3 {
+		t.Fatalf("stock after expiry: %+v, %v", item, err)
+	}
+	if pending, err := s.PendingOutbox(ctx); err != nil || pending != 3 {
+		t.Fatalf("outbox must contain one expiration: pending=%d, error=%v", pending, err)
 	}
 }
 
@@ -403,6 +487,10 @@ func TestGRPCFlowAndValidation(t *testing.T) {
 	health, err := grpc_health_v1.NewHealthClient(connection).Check(ctx, &grpc_health_v1.HealthCheckRequest{})
 	if err != nil || health.GetStatus() != grpc_health_v1.HealthCheckResponse_SERVING {
 		t.Fatalf("health: %+v, %v", health, err)
+	}
+	_, err = grpc_health_v1.NewHealthClient(connection).Check(ctx, &grpc_health_v1.HealthCheckRequest{Service: "unknown"})
+	if status.Code(err) != codes.NotFound {
+		t.Fatalf("unknown health service: %v", err)
 	}
 	ctx = metadata.AppendToOutgoingContext(ctx, "x-api-key", "local-test-api-key-123")
 	_, err = client.CreateItem(ctx, &stockholdv1.CreateItemRequest{
@@ -525,6 +613,50 @@ func TestOutboxEventsAndLeases(t *testing.T) {
 type flakyPublisher struct {
 	failures int
 	ids      []string
+}
+
+type blockingPublisher struct{ started chan struct{} }
+
+func (p blockingPublisher) Publish(ctx context.Context, _ stockhold.OutboxEvent) error {
+	close(p.started)
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+func TestOutboxReleasesLeaseOnShutdown(t *testing.T) {
+	s := testStore(t)
+	ctx := t.Context()
+	if _, err := s.CreateItem(ctx, "SHUTDOWN-01", "Shutdown probe", 1); err != nil {
+		t.Fatal(err)
+	}
+	worker, cancel := context.WithCancel(ctx)
+	defer cancel()
+	publisher := blockingPublisher{started: make(chan struct{})}
+	dispatcher := &outbox.Dispatcher{Store: s, Publisher: publisher, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	done := make(chan error, 1)
+	go func() {
+		_, err := dispatcher.DispatchOnce(worker)
+		done <- err
+	}()
+	select {
+	case <-publisher.started:
+		cancel()
+	case <-time.After(5 * time.Second):
+		t.Fatal("publisher did not start")
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("record canceled attempt: %v", err)
+	}
+	pool := openTestPool(t, ctx)
+	var released bool
+	var lastError string
+	if err := pool.QueryRow(ctx, `SELECT locked_until IS NULL AND lock_token IS NULL, last_error
+		FROM outbox_events WHERE aggregate_key='SHUTDOWN-01'`).Scan(&released, &lastError); err != nil {
+		t.Fatal(err)
+	}
+	if !released || lastError != context.Canceled.Error() {
+		t.Fatalf("shutdown retained lease or lost retry information: released=%v error=%q", released, lastError)
+	}
 }
 
 func (p *flakyPublisher) Publish(_ context.Context, event stockhold.OutboxEvent) error {
@@ -695,7 +827,7 @@ func TestKafkaDelivery(t *testing.T) {
 		if payload["type"] != "stock.item_created" || payload["sku"] != sku || payload["aggregate_sequence"] != float64(1) {
 			t.Fatalf("unexpected broker payload: %+v", payload)
 		}
-		if payload["event_id"] == "" {
+		if id, ok := payload["event_id"].(string); !ok || id == "" {
 			t.Fatal("event ID missing from broker payload")
 		}
 		return

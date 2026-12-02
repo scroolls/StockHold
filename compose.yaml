@@ -1,6 +1,9 @@
+x-redpanda-image: &redpanda-image docker.redpanda.com/redpandadata/redpanda:v26.2.6
+
 services:
   db:
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine
+    restart: unless-stopped
     environment:
       POSTGRES_DB: stockhold
       POSTGRES_USER: stockhold
@@ -8,25 +11,26 @@ services:
     volumes:
       - postgres_data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U stockhold -d stockhold"]
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "stockhold", "-d", "stockhold"]
       interval: 2s
       timeout: 2s
       retries: 20
 
   redpanda:
-    image: docker.redpanda.com/redpandadata/redpanda:v26.2.5
+    image: *redpanda-image
+    restart: unless-stopped
     command:
       - redpanda
       - start
       - --kafka-addr internal://0.0.0.0:9092,external://0.0.0.0:19092
-      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:19092
+      - --advertise-kafka-addr internal://redpanda:9092,external://localhost:${KAFKA_PORT:-19092}
       - --rpc-addr redpanda:33145
       - --advertise-rpc-addr redpanda:33145
       - --mode dev-container
       - --smp 1
       - --default-log-level=warn
     ports:
-      - "127.0.0.1:19092:19092"
+      - "127.0.0.1:${KAFKA_PORT:-19092}:19092"
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     healthcheck:
@@ -35,22 +39,38 @@ services:
       timeout: 5s
       retries: 20
 
+  kafka-init:
+    image: *redpanda-image
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        rpk topic describe stockhold.events.v1 -X brokers=redpanda:9092 \
+          || rpk topic create stockhold.events.v1 --partitions 3 --replicas 1 -X brokers=redpanda:9092
+
   api:
     build: .
+    restart: unless-stopped
+    stop_grace_period: 25s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     depends_on:
       db:
         condition: service_healthy
-      redpanda:
-        condition: service_healthy
-    env_file: .env
+      kafka-init:
+        condition: service_completed_successfully
     environment:
-      DATABASE_URL: postgres://stockhold:stockhold-local-only@db:5432/stockhold?sslmode=disable
+      API_KEY: ${API_KEY:?Set API_KEY in .env or in the shell}
+      DATABASE_URL: postgres://stockhold:stockhold-local-only@db:5432/stockhold?sslmode=disable&pool_max_conns=10
       KAFKA_BROKERS: redpanda:9092
       GRPC_LISTEN_ADDR: ":9090"
       SWEEP_INTERVAL: 2s
       OUTBOX_INTERVAL: 1s
     ports:
-      - "127.0.0.1:9090:9090"
+      - "127.0.0.1:${GRPC_PORT:-9090}:9090"
     healthcheck:
       test: ["CMD", "/stockholdctl", "-addr", "127.0.0.1:9090", "health"]
       interval: 5s

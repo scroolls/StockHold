@@ -57,15 +57,18 @@ func (d *Dispatcher) DispatchOnce(ctx context.Context) (int, error) {
 	publishCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	err = d.Publisher.Publish(publishCtx, event)
 	cancel()
+	// Give an in-flight publish a chance to record its outcome during shutdown.
+	markCtx, cancelMark := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancelMark()
 	if err != nil {
 		next := time.Now().UTC().Add(retryDelay(event.Attempts))
-		if markErr := d.Store.MarkFailed(ctx, event.ID, event.Token, next, err); markErr != nil {
+		if markErr := d.Store.MarkFailed(markCtx, event.ID, event.Token, next, err); markErr != nil {
 			return 1, markErr
 		}
 		d.Log.Warn("event publication deferred", "event_id", event.ID, "attempt", event.Attempts, "error", err)
 		return 1, nil
 	}
-	if err := d.Store.MarkPublished(ctx, event.ID, event.Token, time.Now().UTC()); err != nil {
+	if err := d.Store.MarkPublished(markCtx, event.ID, event.Token, time.Now().UTC()); err != nil {
 		return 1, err
 	}
 	d.Log.Info("event published", "event_id", event.ID, "type", event.Type)

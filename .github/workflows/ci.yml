@@ -4,12 +4,16 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:16.16-alpine
         env:
           POSTGRES_DB: stockhold_test
           POSTGRES_USER: stockhold
@@ -27,30 +31,19 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
         with:
-          go-version-file: go.mod
+          go-version: '1.26.11'
           cache: true
+      - name: Verify modules
+        run: go mod verify
       - name: Test with race detector
         run: go test -race -count=1 ./...
       - name: Vet
         run: go vet ./...
-      - name: Build container image
-        run: docker build -t stockhold:ci .
-      - name: Start broker
-        run: |
-          cp .env.example .env
-          docker compose up -d redpanda
-          for attempt in $(seq 1 30); do
-            if docker compose exec -T redpanda rpk cluster health -X brokers=127.0.0.1:9092; then
-              exit 0
-            fi
-            sleep 2
-          done
-          docker compose logs redpanda
-          exit 1
-      - name: Test Kafka delivery
-        env:
-          TEST_KAFKA_BROKERS: 127.0.0.1:19092
-        run: go test -race -count=1 -run '^TestKafkaDelivery$' ./internal/stockhold
-      - name: Stop broker
-        if: always()
-        run: docker compose down
+
+  compose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build images and verify the full stack
+        run: bash scripts/smoke-compose.sh

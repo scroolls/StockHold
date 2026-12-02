@@ -26,6 +26,10 @@ type Store struct{ pool *pgxpool.Pool }
 func Open(ctx context.Context, dsn string) (*Store, error) {
 	pool, err := pgxpool.New(ctx, dsn)
 	if err != nil {
+		var invalidConfig *pgconn.ParseConfigError
+		if errors.As(err, &invalidConfig) {
+			return nil, errors.New("invalid PostgreSQL connection configuration")
+		}
 		return nil, err
 	}
 	if err := pool.Ping(ctx); err != nil {
@@ -76,7 +80,7 @@ func (s *Store) Migrate(ctx context.Context) error {
 			return err
 		}
 		if _, err := tx.Exec(ctx, string(sql), pgx.QueryExecModeSimpleProtocol); err != nil {
-			return err
+			return fmt.Errorf("migration %s: %w", step.file, err)
 		}
 		if _, err := tx.Exec(ctx, `INSERT INTO schema_migrations (version) VALUES ($1)`, step.version); err != nil {
 			return err
@@ -192,7 +196,7 @@ func (s *Store) Restock(ctx context.Context, sku string, quantity int64, key str
 	return item, false, tx.Commit(ctx)
 }
 
-func (s *Store) Reserve(ctx context.Context, sku string, quantity int64, ttl time.Duration, key string, now time.Time) (Reservation, bool, error) {
+func (s *Store) Reserve(ctx context.Context, sku string, quantity int64, ttl time.Duration, key string, requestedAt time.Time) (Reservation, bool, error) {
 	var err error
 	if sku, err = NormalizeSKU(sku); err != nil {
 		return Reservation{}, false, err
@@ -205,6 +209,10 @@ func (s *Store) Reserve(ctx context.Context, sku string, quantity int64, ttl tim
 	}
 	if err = ValidateKey(key); err != nil {
 		return Reservation{}, false, err
+	}
+	now := requestedAt
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	hash := requestHash("reserve", sku, quantity, int64(ttl/time.Second))
 	var random [16]byte
@@ -220,8 +228,8 @@ func (s *Store) Reserve(ctx context.Context, sku string, quantity int64, ttl tim
 	err = tx.QueryRow(ctx, `INSERT INTO reservations
 		(id, idempotency_key, request_hash, sku, quantity, status, expires_at)
 		VALUES ($1, $2, $3, $4, $5, 'pending', $6)
-		RETURNING created_at, updated_at`, r.ID, key, hash, sku, quantity, r.ExpiresAt).
-		Scan(&r.CreatedAt, &r.UpdatedAt)
+		RETURNING expires_at, created_at, updated_at`, r.ID, key, hash, sku, quantity, r.ExpiresAt).
+		Scan(&r.ExpiresAt, &r.CreatedAt, &r.UpdatedAt)
 	if isUnique(err) {
 		_ = tx.Rollback(ctx)
 		var previous []byte
@@ -233,6 +241,13 @@ func (s *Store) Reserve(ctx context.Context, sku string, quantity int64, ttl tim
 		}
 		if !bytes.Equal(previous, hash) {
 			return Reservation{}, false, ErrConflict
+		}
+		if requestedAt.IsZero() {
+			now = time.Now().UTC()
+		}
+		if r.Status == "pending" && !now.Before(r.ExpiresAt) {
+			r, err = s.Transition(ctx, r.ID, "expire", now)
+			return r, true, err
 		}
 		return r, true, nil
 	}
@@ -249,6 +264,9 @@ func (s *Store) Reserve(ctx context.Context, sku string, quantity int64, ttl tim
 	}
 	if tag.RowsAffected() == 0 {
 		return Reservation{}, false, ErrInsufficient
+	}
+	if requestedAt.IsZero() && !time.Now().Before(r.ExpiresAt) {
+		return Reservation{}, false, ErrExpired
 	}
 	if err := appendEvent(ctx, tx, "reservation.created", r.ID, sku, quantity, "pending", now); err != nil {
 		return Reservation{}, false, err
@@ -299,9 +317,6 @@ func (s *Store) Transition(ctx context.Context, id, action string, now time.Time
 	if err != nil {
 		return Reservation{}, err
 	}
-	if now.IsZero() {
-		now = time.Now().UTC()
-	}
 	if r.Status == wanted {
 		return r, tx.Commit(ctx)
 	}
@@ -309,7 +324,17 @@ func (s *Store) Transition(ctx context.Context, id, action string, now time.Time
 		if action == "expire" {
 			return r, tx.Commit(ctx)
 		}
+		if r.Status == "expired" {
+			return r, ErrExpired
+		}
 		return r, ErrConflict
+	}
+	// An inventory write can hold the SKU lock past the reservation deadline.
+	if _, err := tx.Exec(ctx, `SELECT sku FROM items WHERE sku=$1 FOR NO KEY UPDATE`, r.SKU); err != nil {
+		return Reservation{}, err
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
 	}
 	if !now.Before(r.ExpiresAt) {
 		wanted = "expired"

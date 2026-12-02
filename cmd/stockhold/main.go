@@ -8,6 +8,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -33,8 +34,8 @@ func run(log *slog.Logger) error {
 	if dsn == "" {
 		return fmt.Errorf("DATABASE_URL is required")
 	}
-	if len(key) < 16 {
-		return fmt.Errorf("API_KEY must contain at least 16 characters")
+	if err := validateAPIKey(key); err != nil {
+		return err
 	}
 	addr := os.Getenv("GRPC_LISTEN_ADDR")
 	if addr == "" {
@@ -50,14 +51,17 @@ func run(log *slog.Logger) error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	store, err := stockhold.Open(ctx, dsn)
+	startup, cancelStartup := context.WithTimeout(ctx, 30*time.Second)
+	defer cancelStartup()
+	store, err := stockhold.Open(startup, dsn)
 	if err != nil {
 		return fmt.Errorf("connect to database: %w", err)
 	}
 	defer store.Close()
-	if err := store.Migrate(ctx); err != nil {
+	if err := store.Migrate(startup); err != nil {
 		return fmt.Errorf("apply schema: %w", err)
 	}
+	cancelStartup()
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("listen: %w", err)
@@ -76,15 +80,20 @@ func run(log *slog.Logger) error {
 		options = append(options, grpc.Creds(creds))
 	}
 	server := grpcapi.New(store, key, log, options...)
-	go sweep(ctx, store, sweepInterval, log)
+	var workers sync.WaitGroup
 	if brokers := os.Getenv("KAFKA_BROKERS"); brokers != "" {
 		publisher := outbox.NewKafkaPublisher(brokers)
 		defer publisher.Close()
 		dispatcher := &outbox.Dispatcher{Store: store, Publisher: publisher, Log: log, Interval: outboxInterval}
-		go dispatcher.Run(ctx)
+		workers.Go(func() { dispatcher.Run(ctx) })
 	} else {
 		log.Warn("Kafka publisher disabled; events remain in the outbox")
 	}
+	workers.Go(func() { sweep(ctx, store, sweepInterval, log) })
+	defer func() {
+		stop()
+		workers.Wait()
+	}()
 	serveResult := make(chan error, 1)
 	go func() { serveResult <- server.Serve(listener) }()
 	log.Info("service started", "grpc_addr", addr, "sweep_interval", sweepInterval.String())
@@ -105,7 +114,19 @@ func run(log *slog.Logger) error {
 		server.Stop()
 		<-stopped
 	}
-	log.Info("service stopped")
+	log.Info("gRPC server stopped")
+	return nil
+}
+
+func validateAPIKey(key string) error {
+	if len(key) < 16 {
+		return errors.New("API_KEY must contain at least 16 characters")
+	}
+	for _, char := range key {
+		if char < ' ' || char > '~' {
+			return errors.New("API_KEY must contain printable ASCII")
+		}
+	}
 	return nil
 }
 
@@ -130,7 +151,9 @@ func sweep(ctx context.Context, store *stockhold.Store, interval time.Duration, 
 			return
 		case <-ticker.C:
 			for {
-				n, err := store.ExpirePending(ctx, time.Now().UTC(), 100)
+				batchCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				n, err := store.ExpirePending(batchCtx, time.Now().UTC(), 100)
+				cancel()
 				if err != nil {
 					if ctx.Err() == nil && !errors.Is(err, context.Canceled) {
 						log.Error("expiry sweep failed", "error", err)

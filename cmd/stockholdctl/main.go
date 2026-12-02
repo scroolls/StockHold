@@ -30,7 +30,7 @@ func main() {
 
 func run() error {
 	address := flag.String("addr", "127.0.0.1:9090", "gRPC server address")
-	key := flag.String("key", os.Getenv("API_KEY"), "API key; defaults to API_KEY")
+	key := flag.String("key", "", "API key; defaults to API_KEY")
 	useTLS := flag.Bool("tls", false, "use TLS")
 	caFile := flag.String("ca", "", "CA certificate for TLS")
 	flag.Parse()
@@ -69,10 +69,14 @@ func run() error {
 		}
 		return printJSON(map[string]string{"status": response.GetStatus().String()})
 	}
-	if *key == "" {
+	apiKey := *key
+	if apiKey == "" {
+		apiKey = os.Getenv("API_KEY")
+	}
+	if apiKey == "" {
 		return fmt.Errorf("API_KEY or -key is required")
 	}
-	ctx = metadata.AppendToOutgoingContext(ctx, "x-api-key", *key)
+	ctx = metadata.AppendToOutgoingContext(ctx, "x-api-key", apiKey)
 	client := stockholdv1.NewStockholdServiceClient(connection)
 	var result proto.Message
 	switch args[0] {

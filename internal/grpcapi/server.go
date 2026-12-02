@@ -29,7 +29,7 @@ func New(store *stockhold.Store, key string, log *slog.Logger, extra ...grpc.Ser
 	secret := sha256.Sum256([]byte(key))
 	options := []grpc.ServerOption{
 		grpc.MaxRecvMsgSize(64 << 10),
-		grpc.ChainUnaryInterceptor(auth(secret), logCalls(log)),
+		grpc.ChainUnaryInterceptor(auth(secret), logCalls(log), rpcTimeout),
 	}
 	options = append(options, extra...)
 	server := grpc.NewServer(options...)
@@ -63,6 +63,12 @@ func logCalls(log *slog.Logger) grpc.UnaryServerInterceptor {
 		log.Info("rpc", "method", info.FullMethod, "code", status.Code(err).String(), "duration_ms", time.Since(start).Milliseconds())
 		return result, err
 	}
+}
+
+func rpcTimeout(ctx context.Context, req any, _ *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return handler(ctx, req)
 }
 
 func (s *Service) CreateItem(ctx context.Context, req *stockholdv1.CreateItemRequest) (*stockholdv1.Item, error) {
@@ -105,7 +111,7 @@ func (s *Service) Reserve(ctx context.Context, req *stockholdv1.ReserveRequest) 
 	if req.GetTtlSeconds() < 1 || req.GetTtlSeconds() > 900 {
 		return nil, status.Error(codes.InvalidArgument, "ttl_seconds must be between 1 and 900")
 	}
-	r, replay, err := s.store.Reserve(ctx, req.GetSku(), req.GetQuantity(), time.Duration(req.GetTtlSeconds())*time.Second, req.GetIdempotencyKey(), time.Now().UTC())
+	r, replay, err := s.store.Reserve(ctx, req.GetSku(), req.GetQuantity(), time.Duration(req.GetTtlSeconds())*time.Second, req.GetIdempotencyKey(), time.Time{})
 	if err != nil {
 		return nil, s.mapError(err)
 	}
@@ -193,7 +199,10 @@ type health struct {
 	store *stockhold.Store
 }
 
-func (h *health) Check(ctx context.Context, _ *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+func (h *health) Check(ctx context.Context, req *grpc_health_v1.HealthCheckRequest) (*grpc_health_v1.HealthCheckResponse, error) {
+	if service := req.GetService(); service != "" && service != stockholdv1.StockholdService_ServiceDesc.ServiceName {
+		return nil, status.Error(codes.NotFound, "unknown service")
+	}
 	checkCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
 	if err := h.store.Ping(checkCtx); err != nil {

@@ -18,19 +18,18 @@ func NewKafkaPublisher(brokers string) *KafkaPublisher {
 		addresses[i] = strings.TrimSpace(addresses[i])
 	}
 	return &KafkaPublisher{writer: &kafka.Writer{
-		Addr:                   kafka.TCP(addresses...),
-		Topic:                  stockhold.EventsTopic,
-		Balancer:               &kafka.Hash{},
-		RequiredAcks:           kafka.RequireAll,
-		MaxAttempts:            1,
-		BatchSize:              1,
-		WriteTimeout:           10 * time.Second,
-		AllowAutoTopicCreation: true,
+		Addr:         kafka.TCP(addresses...),
+		Balancer:     &kafka.Hash{},
+		RequiredAcks: kafka.RequireAll,
+		MaxAttempts:  1,
+		BatchSize:    1,
+		WriteTimeout: 10 * time.Second,
 	}}
 }
 
 func (p *KafkaPublisher) Publish(ctx context.Context, event stockhold.OutboxEvent) error {
 	return p.writer.WriteMessages(ctx, kafka.Message{
+		Topic: event.Topic,
 		Key:   []byte(event.Key),
 		Value: event.Payload,
 		Headers: []kafka.Header{
